@@ -164,15 +164,6 @@ export default function TransactionsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date]);
 
-  const totals = useMemo(() => {
-    const paidOut = rows
-      .filter((r) => r.type === "BUY")
-      .reduce((acc, r) => acc + Number(r.mmk_amount), 0);
-    const received = rows
-      .filter((r) => r.type === "SELL")
-      .reduce((acc, r) => acc + Number(r.mmk_amount), 0);
-    return { paidOut, received };
-  }, [rows]);
 
   // tender totals (IN/OUT/NET) based on type BUY/SELL (fallback if summary missing)
   const tenderTotals = useMemo(() => {
@@ -201,8 +192,6 @@ export default function TransactionsPage() {
   }, [rows]);
 
   const totalTx = summary?.total_transactions ?? rows.length;
-  const mmkPaidOut = summary?.total_mmk_paid_out ?? totals.paidOut;
-  const mmkReceived = summary?.total_mmk_received ?? totals.received;
 
   // ✅ prefer backend-calculated tender totals
   const cashIn = summary?.tenders?.cashIn ?? tenderTotals.cashIn;
@@ -311,12 +300,12 @@ export default function TransactionsPage() {
 
         <div className="tx-kpi mc-card">
           <div className="tx-kpi__label">{t("mmkpaidout")}</div>
-          <div className="tx-kpi__value tx-kpi__value--buy">{formatNumber(mmkPaidOut)}</div>
+          <div className="tx-kpi__value tx-kpi__value--buy">{formatNumber(cashOut)}</div>
         </div>
 
         <div className="tx-kpi mc-card">
           <div className="tx-kpi__label">{t("mmkreceived")}</div>
-          <div className="tx-kpi__value tx-kpi__value--sell">{formatNumber(mmkReceived)}</div>
+          <div className="tx-kpi__value tx-kpi__value--sell">{formatNumber(cashIn)}</div>
         </div>       
 
         {/* ✅ NEW: Mobile OUT */}
@@ -382,6 +371,7 @@ export default function TransactionsPage() {
                 <th>Rate</th>
                 <th>Total MMK</th>
                 <th>Payment</th>
+                <th>Provider</th>
                 <th>Customer</th>
                 <th>Cashier</th>
                 <th>Actions</th>
@@ -397,7 +387,7 @@ export default function TransactionsPage() {
                 </>
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="tx-empty">
+                  <td colSpan={11} className="tx-empty">
                     <div className="tx-empty__icon">🧾</div>
                     <div className="tx-empty__title">
                       {currencyFilter ? `No ${currencyFilter} transactions for this date` : "No transactions for this date"}
@@ -486,6 +476,7 @@ export default function TransactionsPage() {
                       <td>
                         <PaymentCell cash={r.cash_amount} mobile={r.mobile_amount} />
                       </td>
+                      <td>{r.mobile_provider || <span className="tx-muted">—</span>}</td>
 
                       <td>
                         {isEditing ? (

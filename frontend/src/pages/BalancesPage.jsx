@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import useT from "../useT";
 import { todayISO,formatNumber } from "../utils/formatters";
@@ -9,6 +9,50 @@ export default function BalancesPage() {
   const { t, lang } = useT();
   const [date, setDate] = useState(todayISO());
   const [me, setMe] = useState(null);
+  const movementDialog = useRef(null);
+  const [movementAction, setMovementAction] = useState("IN");
+  const [movementAccount, setMovementAccount] = useState("CASH_MMK");
+  const [movementSaving, setMovementSaving] = useState(false);
+  const [movementError, setMovementError] = useState("");
+  const [movementStatus, setMovementStatus] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const [history, setHistory] = useState({
+    date: null,
+    rows: [],
+    loading: false,
+    error: "",
+  });
+
+  useEffect(() => {
+    if (!historyOpen || !date || me?.role !== "admin") return;
+
+    const controller = new AbortController();
+    setHistory({ date, rows: [], loading: true, error: "" });
+
+    axios
+      .get("/api/cash-movements", {
+        params: { date },
+        signal: controller.signal,
+      })
+      .then(({ data: rows }) => {
+        if (!controller.signal.aborted) {
+          setHistory({ date, rows, loading: false, error: "" });
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setHistory({
+            date,
+            rows: [],
+            loading: false,
+            error: err.response?.data?.error || "Could not load movement history.",
+          });
+        }
+      });
+
+    return () => controller.abort();
+  }, [date, historyOpen, historyRevision, me?.role]);
 
   // useApi for data fetching - refetches when date changes
   const { data, loading, error: apiError, execute: refresh } = useApi(
@@ -117,6 +161,65 @@ export default function BalancesPage() {
   }, []);
 
   const isAdmin = me?.role === "admin";
+  const isTransfer = movementAction === "TRANSFER";
+
+  function openMovementDialog() {
+    setMovementAction("IN");
+    setMovementAccount("CASH_MMK");
+    setMovementError("");
+    setMovementStatus("");    
+    movementDialog.current.querySelector("form").reset();
+    movementDialog.current.showModal();
+  }
+
+  async function saveMovement(event) {
+    event.preventDefault();
+    if (movementSaving || !isAdmin || !data || data.isClosed) return;
+
+    const form = new FormData(event.currentTarget);
+    const amount = String(form.get("amount") ?? "").trim();
+
+    if (!/^\d+(\.\d{1,2})?$/.test(amount) || Number(amount) <= 0) {
+      setMovementError("Enter a positive MMK amount with up to two decimal places.");
+      return;
+    }
+
+    const details = {
+      businessDate: date,
+      dateTime: new Date().toISOString(),
+      amount,
+      reason: String(form.get("reason") ?? "").trim() || null,
+    };
+
+    setMovementSaving(true);
+    setMovementError("");
+
+    try {
+      if (isTransfer) {
+        await axios.post("/api/cash-movements/transfer", {
+          ...details,
+          fromMethod: movementAccount,
+          toMethod: movementAccount === "CASH_MMK" ? "MOBILE_BANKING" : "CASH_MMK",
+        });
+      } else {
+        await axios.post("/api/cash-movements", {
+          ...details,
+          tenderMethod: movementAccount,
+          direction: movementAction,
+        });
+      }
+    } catch (err) {
+      setMovementError(err.response?.data?.error || "Couldn’t confirm the save. Check the balance before retrying.");
+      return;
+    } finally {
+      setMovementSaving(false);
+    }
+
+    movementDialog.current.close();
+    setMovementStatus(isTransfer ? "Transfer recorded." : "Movement recorded.");
+    setHistoryRevision((value) => value + 1);
+    await refresh();
+  }
 
   const cashIn = Number(data?.tenders?.cashIn ?? 0);
   const cashOut = Number(data?.tenders?.cashOut ?? 0);
@@ -179,6 +282,15 @@ export default function BalancesPage() {
 
     if (!data) return setError("No balance data loaded");
     if (data.openingBalanceMMK == null) return setError("Set opening CASH first.");
+
+    if (
+      data.openingMobileMMK == null &&
+      (mobileIn > 0 || mobileOut > 0)
+    ) {
+      return setError(
+        "Set opening MOBILE first. Enter 0 if the mobile account started at zero."
+      );
+    }
 
     // ✅ If blank => use suggested closing
     const closingCashParsed = parseOptionalNumber(mmkInputs.closingInput);
@@ -330,6 +442,17 @@ export default function BalancesPage() {
             {loading ? "Refreshing…" : "Refresh"}
           </button>
 
+          {isAdmin && (
+            <button
+              type="button"
+              className="tx-btn tx-btn--primary"
+              disabled={loading || !data || data.isClosed || data.openingBalanceMMK == null}
+              onClick={openMovementDialog}
+            >
+              Record money movement
+            </button>
+          )}
+
           {data?.isClosed ? (
             <span className="bal-pill bal-pill--closed">
               <b>CLOSED</b>
@@ -342,6 +465,145 @@ export default function BalancesPage() {
         </div>
       </div>
 
+      {movementStatus && <p role="status">{movementStatus}</p>}
+
+      <dialog
+        ref={movementDialog}
+        aria-labelledby="movement-title"
+        onCancel={(event) => {
+          if (movementSaving) event.preventDefault();
+        }}
+        style={{ width: "min(420px, calc(100% - 2rem))", borderRadius: 12 }}
+      >
+        <form onSubmit={saveMovement} style={{ display: "grid", gap: 12 }}>
+          <h2 id="movement-title" style={{ margin: 0 }}>Record money movement</h2>
+          <div className="bal-subtitle">Business date {date}</div>
+
+          <label style={{ display: "grid", gap: 4 }}>
+            Action
+            <select
+              className="tx-input"
+              value={movementAction}
+              onChange={(event) => setMovementAction(event.target.value)}
+              disabled={movementSaving}
+            >
+              <option value="IN">Top up</option>
+              <option value="OUT">Withdraw</option>
+              <option value="TRANSFER">Transfer between accounts</option>
+            </select>
+          </label>
+
+          <label style={{ display: "grid", gap: 4 }}>
+            {isTransfer ? "From" : "Account"}
+            <select
+              className="tx-input"
+              value={movementAccount}
+              onChange={(event) => setMovementAccount(event.target.value)}
+              disabled={movementSaving}
+            >
+              <option value="CASH_MMK">Cash drawer</option>
+              <option value="MOBILE_BANKING">Mobile banking</option>
+            </select>
+          </label>
+
+          {isTransfer && (
+            <div>
+              <strong>To</strong>{" "}
+              {movementAccount === "CASH_MMK" ? "Mobile banking" : "Cash drawer"}
+            </div>
+          )}
+
+          <label style={{ display: "grid", gap: 4 }}>
+            Amount (MMK)
+            <input
+              name="amount"
+              className="tx-input"
+              type="number"
+              inputMode="decimal"
+              min="0.01"
+              step="0.01"
+              required
+              disabled={movementSaving}
+            />
+          </label>
+
+          <label style={{ display: "grid", gap: 4 }}>
+            Reason (optional)
+            <input name="reason" className="tx-input" disabled={movementSaving} />
+          </label>
+
+          {movementError && <div role="alert">{movementError}</div>}
+
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button
+              type="button"
+              className="tx-btn tx-btn--ghost"
+              disabled={movementSaving}
+              onClick={() => movementDialog.current.close()}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="tx-btn tx-btn--primary" disabled={movementSaving}>
+              {movementSaving ? "Saving…" : "Save movement"}
+            </button>
+          </div>
+        </form>
+      </dialog> 
+
+      {isAdmin && (
+        <details
+          className="mc-card"
+          onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
+          style={{ marginBlock: 12, padding: 12 }}
+        >
+          <summary>Money movement history</summary>
+
+          {!date ? (
+            <p>Select a business date.</p>
+          ) : history.date !== date || history.loading ? (
+            <p role="status">Loading movements…</p>
+          ) : history.error ? (
+            <p role="alert">{history.error}</p>
+          ) : history.rows.length === 0 ? (
+            <p>No money movements recorded for this date.</p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table className="tx-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Time (Myanmar)</th>
+                    <th scope="col">Account</th>
+                    <th scope="col">Direction</th>
+                    <th scope="col">Amount (MMK)</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">Recorded by</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.rows.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        {new Date(row.date_time).toLocaleTimeString("en-GB", {
+                          timeZone: "Asia/Yangon",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </td>
+                      <td>
+                        {row.tender_method === "CASH_MMK" ? "Cash drawer" : "Mobile banking"}
+                      </td>
+                      <td>{row.direction === "IN" ? "In" : "Out"}</td>
+                      <td>{formatNumber(row.amount)}</td>
+                      <td>{row.reason || "—"}</td>
+                      <td>{row.created_by || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </details>
+      )}
       {/* Alerts (errors only) */}
       {error ? (
         <div className="tx-alert tx-alert--danger">

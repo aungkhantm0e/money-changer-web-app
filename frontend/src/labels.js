@@ -3,9 +3,9 @@ export const labels = {
     language: "Language",
     transactions: "Transactions",
     totaltransactions:"Total Transactions",
-    mmkreceived:"MMK RECEIVED (SELL)",
+    mmkreceived:"Cash In (SELL)",
     mmkreceivedmobile:"Mobile IN (SELL)",
-    mmkpaidout:"MMK PAID OUT (BUY)",
+    mmkpaidout:"Cash OUT (BUY)",
     mmkpaidoutmobile:"Mobile out (BUY)",
     mobileNet:"Mobile Net",
 

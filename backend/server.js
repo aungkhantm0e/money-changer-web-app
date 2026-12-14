@@ -356,15 +356,18 @@ app.get("/api/balances/available", requireAuth, async (req, res) => {
           ), 0)
 
         + COALESCE((
-            SELECT SUM(
-              CASE
-                WHEN t.type = 'SELL' THEN t.mmk_amount
-                WHEN t.type = 'BUY'  THEN -t.mmk_amount
-              END
-            )
-            FROM transactions t
-            WHERE t.business_date = db.business_date
-          ), 0)
+          SELECT SUM(
+            CASE
+              WHEN t.type = 'SELL' THEN tp.amount_mmk
+              WHEN t.type = 'BUY'  THEN -tp.amount_mmk
+              ELSE 0
+            END
+          )
+          FROM transaction_payments tp
+          JOIN transactions t ON t.id = tp.transaction_id
+          WHERE t.business_date = db.business_date
+            AND tp.method = 'CASH_MMK'
+        ), 0)
 
         AS available_mmk
 
@@ -476,6 +479,141 @@ app.post("/api/cash-movements", requireAuth, async (req, res) => {
     client.release();
   }
 });
+
+//transfer from mobile to cash
+app.post("/api/cash-movements/transfer",requireAuth,requireRole("admin"),async (req, res) => {
+    const {
+      businessDate,
+      dateTime,
+      fromMethod,
+      toMethod,
+      amount,
+      reason,
+      referenceNo,
+    } = req.body;
+
+    const methods = ["CASH_MMK", "MOBILE_BANKING"];
+    if (
+      !methods.includes(fromMethod) ||
+      !methods.includes(toMethod) ||
+      fromMethod === toMethod
+    ) {
+      return res.status(400).json({
+        error: "Choose two different accounts: cash and mobile banking.",
+      });
+    }
+
+    const amountText = String(amount ?? "").trim();
+    if (!/^\d+(\.\d{1,2})?$/.test(amountText) || Number(amountText) <= 0) {
+      return res.status(400).json({
+        error: "Enter a positive amount with at most two decimal places.",
+      });
+    }
+
+    const transferTime = new Date(dateTime);
+    if (
+      typeof businessDate !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(businessDate) ||
+      typeof dateTime !== "string" ||
+      !Number.isFinite(transferTime.getTime())
+    ) {
+      return res.status(400).json({ error: "Enter a valid date and time." });
+    }
+
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query("BEGIN");
+
+      const day = await client.query(
+        `SELECT closed_at
+         FROM daily_balances
+         WHERE business_date = $1::date
+         FOR UPDATE`,
+        [businessDate]
+      );
+
+      if (day.rowCount === 0 || day.rows[0].closed_at) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({
+          error: "Transfers require an open balance day.",
+        });
+      }
+
+      const source = await getAvailableMMK(client, businessDate, fromMethod);
+      if (source.available < Number(amountText)) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({
+          error: `Insufficient funds. Available: ${source.available} MMK.`,
+        });
+      }
+
+      const result = await client.query(
+        `INSERT INTO cash_movements (
+           business_date, date_time, tender_method, currency_code,
+           amount, direction, reason, reference_no, created_by
+         )
+         VALUES
+           ($1::date, $2::timestamptz, $3, NULL, $5, 'OUT', $6, $7, $8),
+           ($1::date, $2::timestamptz, $4, NULL, $5, 'IN',  $6, $7, $8)
+         RETURNING *`,
+        [
+          businessDate,
+          transferTime.toISOString(),
+          fromMethod,
+          toMethod,
+          amountText,
+          reason || "Internal transfer",
+          referenceNo || null,
+          req.user.username,
+        ]
+      );
+
+      await client.query("COMMIT");
+      return res.status(201).json({ movements: result.rows });
+    } catch (err) {
+      if (client) await client.query("ROLLBACK").catch(() => {});
+      console.error("Money transfer failed:", err);
+      return res.status(500).json({ error: "Could not save the transfer." });
+    } finally {
+      client?.release();
+    }
+  }
+);
+
+//history of cashmovement
+app.get(
+  "/api/cash-movements",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    const { date } = req.query;
+
+    if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ error: "Select a valid business date." });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, date_time, tender_method, direction, amount,
+                reason, reference_no, created_by
+         FROM cash_movements
+         WHERE business_date = $1::date
+           AND tender_method IN ('CASH_MMK', 'MOBILE_BANKING')
+         ORDER BY date_time DESC, id DESC`,
+        [date]
+      );
+
+      res.json(rows);
+    } catch (err) {
+      if (err.code === "22008" || err.code === "22007") {
+        return res.status(400).json({ error: "Select a valid business date." });
+      }
+      console.error("Could not load money movements:", err);
+      res.status(500).json({ error: "Could not load money movement history." });
+    }
+  }
+);
 
 // Create a transaction (BUY/SELL) and calculate MMK amount
 app.post("/api/transactions", requireAuth, async (req, res) => {
@@ -873,7 +1011,7 @@ app.get("/api/reports/range", requireAuth, async (req, res) => {
         COUNT(*)::int AS total_transactions,
         COALESCE(SUM(CASE WHEN type='BUY'  THEN mmk_amount ELSE 0 END), 0) AS total_mmk_paid_out,
         COALESCE(SUM(CASE WHEN type='SELL' THEN mmk_amount ELSE 0 END), 0) AS total_mmk_received
-      FROM transactions
+      FROM transactions      
       WHERE business_date >= $1::date
         AND business_date <= $2::date
       `,
@@ -884,13 +1022,27 @@ app.get("/api/reports/range", requireAuth, async (req, res) => {
     const pl = await pool.query(
       `
       SELECT
-        COALESCE(SUM(closing_balance_mmk - opening_balance_mmk), 0) AS profit_loss_mmk
+        COALESCE(SUM(
+          closing_balance_mmk - opening_balance_mmk - COALESCE(movements.cash_net, 0)
+        ), 0) AS profit_loss_mmk,
+        SUM(
+          closing_mobile_mmk - opening_mobile_mmk - COALESCE(movements.mobile_net, 0)
+        ) AS profit_loss_mobile_mmk
       FROM daily_balances
+      LEFT JOIN LATERAL (
+      SELECT
+        SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                WHEN cm.direction = 'OUT' THEN -cm.amount END)
+          FILTER (WHERE cm.tender_method = 'CASH_MMK') AS cash_net,
+        SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                WHEN cm.direction = 'OUT' THEN -cm.amount END)
+          FILTER (WHERE cm.tender_method = 'MOBILE_BANKING') AS mobile_net
+      FROM cash_movements cm
+      WHERE cm.business_date = daily_balances.business_date
+    ) movements ON TRUE
       WHERE business_date >= $1::date
         AND business_date <= $2::date
         AND closed_at IS NOT NULL
-        AND opening_balance_mmk IS NOT NULL
-        AND closing_balance_mmk IS NOT NULL
       `,
       [start, end]
     );
@@ -900,6 +1052,10 @@ app.get("/api/reports/range", requireAuth, async (req, res) => {
       end,
       ...tx.rows[0],
       profit_loss_mmk: Number(pl.rows[0].profit_loss_mmk),
+      profit_loss_mobile_mmk:
+        pl.rows[0].profit_loss_mobile_mmk == null
+          ? null
+          : Number(pl.rows[0].profit_loss_mobile_mmk),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -928,13 +1084,27 @@ app.get("/api/reports/monthly", requireAuth, async (req, res) => {
       pl AS (
         SELECT
           date_trunc('month', business_date) AS m,
-          COALESCE(SUM(closing_balance_mmk - opening_balance_mmk), 0) AS profit_loss_mmk
+          COALESCE(SUM(
+            closing_balance_mmk - opening_balance_mmk - COALESCE(movements.cash_net, 0)
+          ), 0) AS profit_loss_mmk,
+          SUM(
+            closing_mobile_mmk - opening_mobile_mmk - COALESCE(movements.mobile_net, 0)
+          ) AS profit_loss_mobile_mmk
         FROM daily_balances
+        LEFT JOIN LATERAL (
+          SELECT
+            SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                    WHEN cm.direction = 'OUT' THEN -cm.amount END)
+              FILTER (WHERE cm.tender_method = 'CASH_MMK') AS cash_net,
+            SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                    WHEN cm.direction = 'OUT' THEN -cm.amount END)
+              FILTER (WHERE cm.tender_method = 'MOBILE_BANKING') AS mobile_net
+          FROM cash_movements cm
+          WHERE cm.business_date = daily_balances.business_date
+        ) movements ON TRUE
         WHERE business_date >= ($1 || '-01-01')::date
           AND business_date <  (($1 || '-01-01')::date + INTERVAL '1 year')
-          AND closed_at IS NOT NULL
-          AND opening_balance_mmk IS NOT NULL
-          AND closing_balance_mmk IS NOT NULL
+          AND closed_at IS NOT NULL        
         GROUP BY 1
       ),
       tenders AS (
@@ -957,6 +1127,7 @@ app.get("/api/reports/monthly", requireAuth, async (req, res) => {
         COALESCE(tx.total_mmk_paid_out, 0) AS total_mmk_paid_out,
         COALESCE(tx.total_mmk_received, 0) AS total_mmk_received,
         COALESCE(pl.profit_loss_mmk, 0) AS profit_loss_mmk,
+        pl.profit_loss_mobile_mmk AS profit_loss_mobile_mmk,
 
         COALESCE(tenders.cash_in, 0) AS cash_in,
         COALESCE(tenders.cash_out, 0) AS cash_out,
@@ -998,11 +1169,25 @@ app.get("/api/reports/yearly", requireAuth, async (req, res) => {
       pl AS (
         SELECT
           date_trunc('year', business_date) AS y,
-          COALESCE(SUM(closing_balance_mmk - opening_balance_mmk), 0) AS profit_loss_mmk
+          COALESCE(SUM(
+            closing_balance_mmk - opening_balance_mmk - COALESCE(movements.cash_net, 0)
+          ), 0) AS profit_loss_mmk,
+          SUM(
+            closing_mobile_mmk - opening_mobile_mmk - COALESCE(movements.mobile_net, 0)
+          ) AS profit_loss_mobile_mmk
         FROM daily_balances
+        LEFT JOIN LATERAL (
+          SELECT
+            SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                    WHEN cm.direction = 'OUT' THEN -cm.amount END)
+              FILTER (WHERE cm.tender_method = 'CASH_MMK') AS cash_net,
+            SUM(CASE WHEN cm.direction = 'IN' THEN cm.amount
+                    WHEN cm.direction = 'OUT' THEN -cm.amount END)
+              FILTER (WHERE cm.tender_method = 'MOBILE_BANKING') AS mobile_net
+          FROM cash_movements cm
+          WHERE cm.business_date = daily_balances.business_date
+        ) movements ON TRUE
         WHERE closed_at IS NOT NULL
-          AND opening_balance_mmk IS NOT NULL
-          AND closing_balance_mmk IS NOT NULL
         GROUP BY 1
       ),
       tenders AS (
@@ -1022,6 +1207,7 @@ app.get("/api/reports/yearly", requireAuth, async (req, res) => {
         COALESCE(tx.total_mmk_paid_out, 0) AS total_mmk_paid_out,
         COALESCE(tx.total_mmk_received, 0) AS total_mmk_received,
         COALESCE(pl.profit_loss_mmk, 0) AS profit_loss_mmk,
+        pl.profit_loss_mobile_mmk AS profit_loss_mobile_mmk,
 
         COALESCE(tenders.cash_in, 0)   AS cash_in,
         COALESCE(tenders.cash_out, 0)  AS cash_out,
@@ -1064,7 +1250,9 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
 
         -- aggregated payment breakdown
         COALESCE(SUM(CASE WHEN tp.method = 'CASH_MMK' THEN tp.amount_mmk ELSE 0 END), 0) AS cash_amount,
-        COALESCE(SUM(CASE WHEN tp.method = 'MOBILE_BANKING' THEN tp.amount_mmk ELSE 0 END), 0) AS mobile_amount
+        COALESCE(SUM(CASE WHEN tp.method = 'MOBILE_BANKING' THEN tp.amount_mmk ELSE 0 END), 0) AS mobile_amount,
+        STRING_AGG(DISTINCT NULLIF(BTRIM(tp.provider), ''), ', ')
+          FILTER (WHERE tp.method = 'MOBILE_BANKING') AS mobile_provider
 
       FROM transactions t
       LEFT JOIN transaction_payments tp
@@ -1443,15 +1631,35 @@ app.get("/api/balances", async (req, res) => {
     const mobileIn = Number(tenderTotals.rows[0].mobile_in);
     const mobileOut = Number(tenderTotals.rows[0].mobile_out);
 
+    const movements = await pool.query(
+      `
+      SELECT
+        COALESCE(SUM(
+          CASE WHEN direction = 'IN' THEN amount
+              WHEN direction = 'OUT' THEN -amount END
+        ) FILTER (WHERE tender_method = 'CASH_MMK'), 0) AS cash_net,
+        COALESCE(SUM(
+          CASE WHEN direction = 'IN' THEN amount
+              WHEN direction = 'OUT' THEN -amount END
+        ) FILTER (WHERE tender_method = 'MOBILE_BANKING'), 0) AS mobile_net
+      FROM cash_movements
+      WHERE business_date = $1::date
+      `,
+      [date]
+    );
+
+    const cashMovementNet = Number(movements.rows[0].cash_net);
+    const mobileMovementNet = Number(movements.rows[0].mobile_net);
+
     const suggestedClosingCash =
-      openingCash === null || openingCash === undefined
+      openingCash == null
         ? null
-        : Number((Number(openingCash) + cashIn - cashOut).toFixed(2));
+        : Number((Number(openingCash) + cashIn - cashOut + cashMovementNet).toFixed(2));
 
     const suggestedClosingMobile =
-      openingMobile === null || openingMobile === undefined
+      openingMobile == null
         ? null
-        : Number((Number(openingMobile) + mobileIn - mobileOut).toFixed(2));
+        : Number((Number(openingMobile) + mobileIn - mobileOut + mobileMovementNet).toFixed(2));
 
     // 2.5️⃣ Keep your old transaction totals (business volume) if you still want them
     const txTotals = await pool.query(
